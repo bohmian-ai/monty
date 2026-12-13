@@ -22,6 +22,10 @@ implementation**.
 - `OsFunctionCall` — the typed OS-call payloads sandboxed code suspends with
   (file reads/writes, `open()`, `os.getenv`, ...), plus the `stat_result`
   builders hosts use to answer them.
+  `write_payload_bytes()` returns `None` for reads, non-creating opens and non-filesystem calls.
+  Creating or truncating opens, metadata mutations such as rename, and empty writes return `Some(0)`.
+  Writes and appends report `Some(bytes)` using the binary length or UTF-8 byte length.
+  `is_write()` uses this same classification.
 - `MontyPath` preserves OS-call paths for validation; `normalize_virtual_path`
   provides the lexical POSIX normalization shared by the interpreter, mounts, and `OsFunctionCall::to_args()` callbacks.
   It borrows canonical paths and resolves relative inputs from `/`.

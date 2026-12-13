@@ -149,6 +149,38 @@ it returns `None` after the worker is released or discarded.
 Restore only unmodified snapshots whose provenance and integrity the caller has established;
 see [snapshot security](../security.md#deserializing-snapshots).
 
+### Servicing mounted OS calls
+
+Use [`Checkout::resume_from_mounts`](../api/rust/monty-pool.md#checkout) to service a suspended OS call and resume Python together.
+To release host access before Python resumes, split those steps.
+In this example the host supplies an acquisition function that returns an owned guard for the requested [`MountAccess`](../api/rust/monty-pool.md#mountaccess).
+A write with zero payload can still change the filesystem.
+
+```rust,no_run
+use monty_pool::{Checkout, MountAccess, OnPrint, PoolError, ResumeValue, TurnEvent};
+
+async fn handle_os_call<G: Send + 'static>(
+    session: &mut Checkout,
+    acquire: impl FnOnce(MountAccess) -> G,
+    on_print: OnPrint<'_>,
+) -> Result<TurnEvent, PoolError> {
+    if let Some(access) = session.pending_mount_access() {
+        let guard = acquire(access);
+        if let Some(value) = session.service_mounts_with(move || guard).await? {
+            return session.resume_serviced(value, on_print).await;
+        }
+    }
+    session.resume(ResumeValue::NotHandled, on_print).await
+}
+```
+
+With no mounted access the example skips servicing.
+If no mount covers the path, service returns `Ok(None)`.
+Both paths leave the call pending for a custom handler or the default `NotHandled` response.
+A handled call supplies a return value or a mount exception, while `?` propagates pool failures.
+The blocking job owns the guard until its handler exits, even if the waiter cancels and the worker must be discarded.
+Use `service_mounts()` when no guard is needed.
+
 ### What the pool adds over in-process execution
 
 - **Crash isolation** — a segfault, stack-overflow abort or allocator abort in the sandbox becomes [`PoolError::Crashed`](../api/rust/monty-pool.md#poolerror);

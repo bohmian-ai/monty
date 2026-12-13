@@ -113,6 +113,30 @@ The caller must establish that restored bytes are unmodified output from a trust
 Neither the pool nor the interpreter authenticates snapshots; successful loading does not establish validity.
 Invalid snapshots have no correctness or availability guarantees.
 
+### Servicing mounted OS calls
+
+For a pending `TurnEvent::OsCall`, `Checkout::resume_from_mounts` handles the mount I/O and resumes Python in one call.
+It returns `Ok(Some(event))` on success or `Ok(None)` for an uncovered call, leaving the suspension for your OS handler.
+
+If your host schedules CPU and filesystem access separately, release the CPU lane and use the split API.
+
+1. Inspect `pending_mount_access()` on the suspended checkout.
+   It reports `MountAccess::Read` or `MountAccess::Write { bytes }` without copying the payload.
+   A zero-byte mutation such as rename still needs write access.
+   Classification does not check path coverage.
+   With no mounted access, use your OS handler.
+2. Move your guard into `service_mounts_with(move || guard)`, or call `service_mounts()` when no guard is needed.
+   The blocking job calls the closure just before dispatch and drops its result when the handler exits, even on error.
+   If no job is submitted, the closure is dropped without running.
+3. For `Ok(Some(value))`, reacquire the CPU lane and pass the return value or mount exception to `resume_serviced`.
+   This preserves the combined API's catchable exception fallback for an oversized reply.
+   For `Ok(None)`, handle the pending call yourself or resume with `ResumeValue::NotHandled`.
+   Propagate pool failures separately.
+
+Cancelling service after submission abandons the turn.
+The running job keeps the guard through the last filesystem operation.
+The next checkout operation discards the interrupted worker and reports a protocol error.
+
 ## Protections over in-process execution
 
 - **Crash isolation** — a segfault, stack-overflow abort, or allocator abort in the sandbox
