@@ -269,18 +269,43 @@ impl OsFunctionCall {
     /// don't).
     #[must_use]
     pub fn is_write(&self) -> bool {
+        self.write_payload_bytes().is_some()
+    }
+
+    /// Byte length supplied by a filesystem mutation, including UTF-8 encoding.
+    /// Metadata changes and creating opens return `Some(0)`. Reads and calls
+    /// unrelated to the filesystem return `None`.
+    #[must_use]
+    pub fn write_payload_bytes(&self) -> Option<u64> {
         match self {
-            Self::WriteText(_)
-            | Self::WriteBytes(_)
-            | Self::AppendText(_)
-            | Self::AppendBytes(_)
-            | Self::Mkdir(_)
-            | Self::CreateExclusive(_)
-            | Self::Unlink(_)
-            | Self::Rmdir(_)
-            | Self::Rename(_) => true,
-            Self::Open(args) => args.mode.create(),
-            _ => false,
+            Self::WriteText(args) | Self::AppendText(args) => Some(args.data.len() as u64),
+            Self::WriteBytes(args) | Self::AppendBytes(args) => Some(args.data.len() as u64),
+            Self::Open(args) => args.mode.create().then_some(0),
+            Self::Mkdir(_) | Self::CreateExclusive(_) | Self::Unlink(_) | Self::Rmdir(_) | Self::Rename(_) => Some(0),
+            Self::Exists(_)
+            | Self::IsFile(_)
+            | Self::IsDir(_)
+            | Self::IsSymlink(_)
+            | Self::ReadText(_)
+            | Self::ReadBytes(_)
+            | Self::Stat(_)
+            | Self::Iterdir(_)
+            | Self::Scan(_)
+            | Self::Resolve(_)
+            | Self::Absolute(_)
+            | Self::Getenv(_)
+            | Self::GetEnviron
+            | Self::DateToday
+            | Self::DateTimeNow(_)
+            | Self::Urandom(_)
+            | Self::Time(_)
+            | Self::Sleep(_)
+            | Self::SystemSleep(_)
+            | Self::AsyncSleep(_)
+            | Self::AsyncSystemSleep(_)
+            | Self::Import(_)
+            | Self::ImportStubs(_)
+            | Self::GetTypeHints(_) => None,
         }
     }
 

@@ -19,15 +19,19 @@ use std::{
     path::{Path, PathBuf},
     pin::pin,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc as std_mpsc,
+    },
     thread,
     time::Duration,
 };
 
 use insta::assert_snapshot;
 use monty_pool::{
-    Checkout, DEFAULT_MAX_CHECKOUTS_PER_WORKER, MountSpec, MountSpecMode, Pool, PoolConfig, PoolError, PrintFuture,
-    ReplConfig, ResumeValue, StreamedCall, TurnEvent, on_print_sync,
+    Checkout, DEFAULT_MAX_CHECKOUTS_PER_WORKER, MountAccess, MountSpec, MountSpecMode, Pool, PoolConfig, PoolError,
+    PrintFuture, ReplConfig, ResumeValue, StreamedCall, TurnEvent, on_print_sync,
 };
 // only the unix-gated raw-path test forges worker frames
 #[cfg(unix)]
@@ -47,7 +51,7 @@ use monty_types::{
 #[cfg(unix)]
 use tokio::time::{Instant, timeout};
 use tokio::{
-    sync::{Mutex as AsyncMutex, mpsc::unbounded_channel},
+    sync::{Mutex as AsyncMutex, mpsc::unbounded_channel, oneshot},
     time::sleep,
 };
 
@@ -4158,4 +4162,492 @@ async fn evicted_idle_workers_are_replaced_by_fresh_ones() {
         assert!(Instant::now() < deadline, "the pool never refilled: {pids:?}");
         sleep(Duration::from_millis(10)).await;
     }
+}
+
+// =============================================================================
+// Split mount servicing & MountAccess classification
+// =============================================================================
+
+/// Tracks exact drop count and signals asynchronously when dropped, without sleeps.
+struct MountOwnerGuard {
+    drops: Arc<AtomicUsize>,
+    dropped_tx: Option<oneshot::Sender<()>>,
+}
+
+impl MountOwnerGuard {
+    fn new() -> (Self, Arc<AtomicUsize>, oneshot::Receiver<()>) {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        (
+            Self {
+                drops: Arc::clone(&drops),
+                dropped_tx: Some(dropped_tx),
+            },
+            drops,
+            dropped_rx,
+        )
+    }
+}
+
+impl Drop for MountOwnerGuard {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, Ordering::SeqCst);
+        if let Some(tx) = self.dropped_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// Dropping the awaiting `service_mounts_with` future while the blocking worker
+/// is executing must not release the owner early: the running job keeps custody
+/// until `handle_os_call` exits, then releases it exactly once.
+#[tokio::test]
+async fn service_mounts_with_holds_owner_across_cancelled_waiter() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(config()).await.unwrap();
+    let mut session = pool.checkout(&ReplConfig::default()).await.unwrap();
+
+    let event = session
+        .feed(
+            "from pathlib import Path\nPath('/mnt/out.txt').write_text('hello')",
+            vec![],
+            vec![MountSpec::new("/mnt", dir.path(), MountSpecMode::ReadWrite).unwrap()],
+            false,
+            &mut no_print,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(event, TurnEvent::OsCall { .. }), "got {event:?}");
+    assert_eq!(session.pending_mount_access(), Some(MountAccess::Write { bytes: 5 }));
+
+    let (guard, drops, mut dropped_rx) = MountOwnerGuard::new();
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let (release_tx, release_rx) = std_mpsc::sync_channel::<()>(1);
+
+    {
+        let service = session.service_mounts_with(move || {
+            let _ = entered_tx.send(());
+            release_rx.recv().unwrap();
+            guard
+        });
+        tokio::pin!(service);
+        tokio::select! {
+            biased;
+            _ = &mut service => panic!("service_mounts_with cannot finish while parked"),
+            res = entered_rx => res.unwrap(),
+        }
+        // `service` is dropped here while the blocking job is still parked.
+    }
+
+    // Ownership remains inside the blocking job after the waiter is dropped.
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        dropped_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert_eq!(session.pending_mount_access(), None);
+
+    // Release the blocking job; it runs the real mount write and drops the owner once.
+    release_tx.send(()).unwrap();
+    dropped_rx.await.unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read_to_string(dir.path().join("out.txt")).unwrap(), "hello");
+
+    // The cancelled checkout discards the worker on the next call.
+    let err = session.service_mounts().await.unwrap_err();
+    let PoolError::Protocol(message) = err else {
+        panic!("expected Protocol after cancelled mount service, got {err:?}");
+    };
+    assert_eq!(
+        message,
+        "a previous protocol turn was cancelled mid-flight; the worker was discarded"
+    );
+    let err = session
+        .resume_serviced(ResumeValue::Return(MontyObject::none()), &mut no_print)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PoolError::Finished), "got {err:?}");
+}
+
+/// On success, `service_mounts_with` drops the owner inside the blocking job
+/// before returning, Python stays suspended until `resume_serviced`, and Python
+/// resumes cleanly afterwards.
+#[tokio::test]
+async fn service_mounts_with_success_drops_owner_before_python_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(config()).await.unwrap();
+    let mut session = pool.checkout(&ReplConfig::default()).await.unwrap();
+
+    let printed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let printed_sink = Arc::clone(&printed);
+    let mut capture_print = on_print_sync(move |_stream, text| {
+        printed_sink.lock().unwrap().push(text.to_owned());
+    });
+
+    let event = session
+        .feed(
+            "from pathlib import Path\nPath('/mnt/a.txt').write_text('hi')\nprint('resumed')\n'done'",
+            vec![],
+            vec![MountSpec::new("/mnt", dir.path(), MountSpecMode::ReadWrite).unwrap()],
+            false,
+            &mut capture_print,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(event, TurnEvent::OsCall { .. }), "got {event:?}");
+    assert_eq!(session.pending_mount_access(), Some(MountAccess::Write { bytes: 2 }));
+
+    let (guard, drops, _dropped_rx) = MountOwnerGuard::new();
+    let value = session
+        .service_mounts_with(move || guard)
+        .await
+        .unwrap()
+        .expect("mount should service the write");
+
+    // Owner was already dropped inside the blocking job; Python has not resumed.
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(printed.lock().unwrap().is_empty());
+    assert_eq!(session.pending_mount_access(), None);
+    assert_eq!(fs::read_to_string(dir.path().join("a.txt")).unwrap(), "hi");
+
+    let event = session.resume_serviced(value, &mut capture_print).await.unwrap();
+    assert_eq!(expect_complete(event), MontyObject::string("done".to_owned()));
+    assert_eq!(printed.lock().unwrap().concat(), "resumed\n");
+    session.finish().await.unwrap();
+}
+
+/// Refusals (read-only mount, write-bytes limit), uncovered paths, and
+/// unsubmitted calls (no mounts, idle checkout, non-OS call) all drop the owner
+/// exactly once and keep the session healthy.
+#[tokio::test]
+async fn service_mounts_with_refusal_error_and_unsubmitted_drop_owner_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(config()).await.unwrap();
+    let mut session = pool.checkout(&ReplConfig::default()).await.unwrap();
+
+    // (1) Read-only refusal.
+    let event = session
+        .feed(
+            "from pathlib import Path\nPath('/mnt/ro.txt').write_text('no')",
+            vec![],
+            vec![MountSpec::new("/mnt", dir.path(), MountSpecMode::ReadOnly).unwrap()],
+            false,
+            &mut no_print,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(event, TurnEvent::OsCall { .. }), "got {event:?}");
+    assert_eq!(session.pending_mount_access(), Some(MountAccess::Write { bytes: 2 }));
+    let (guard, drops, _dropped_rx) = MountOwnerGuard::new();
+    let value = session
+        .service_mounts_with(move || guard)
+        .await
+        .unwrap()
+        .expect("read-only mount should service into PermissionError");
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(matches!(&value, ResumeValue::Error(exc) if exc.exc_type() == ExcType::PermissionError));
+    let err = session.resume_serviced(value, &mut no_print).await.unwrap_err();
+    assert!(matches!(err, PoolError::Runtime(exc) if exc.exc_type() == ExcType::PermissionError));
+
+    // (2) Write-bytes-limit error.
+    let mut limited = MountSpec::new("/mnt", dir.path(), MountSpecMode::ReadWrite).unwrap();
+    limited.write_bytes_limit = Some(2);
+    let event = session
+        .feed(
+            "Path('/mnt/over.txt').write_text('12345')",
+            vec![],
+            vec![limited],
+            false,
+            &mut no_print,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(event, TurnEvent::OsCall { .. }), "got {event:?}");
+    assert_eq!(session.pending_mount_access(), Some(MountAccess::Write { bytes: 5 }));
+    let (guard, drops, _dropped_rx) = MountOwnerGuard::new();
+    let value = session
+        .service_mounts_with(move || guard)
+        .await
+        .unwrap()
+        .expect("limited mount should service into OSError");
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(matches!(&value, ResumeValue::Error(exc) if exc.exc_type() == ExcType::OSError));
+    let err = session.resume_serviced(value, &mut no_print).await.unwrap_err();
+    assert!(matches!(err, PoolError::Runtime(exc) if exc.exc_type() == ExcType::OSError));
+
+    // (3) Uncovered path leaves the pending call intact and drops the owner once.
+    let event = session
+        .feed(
+            "Path('/elsewhere/x.txt').read_text()",
+            vec![],
+            vec![MountSpec::new("/mnt", dir.path(), MountSpecMode::ReadOnly).unwrap()],
+            false,
+            &mut no_print,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(event, TurnEvent::OsCall { .. }), "got {event:?}");
+    assert_eq!(session.pending_mount_access(), Some(MountAccess::Read));
+    let (guard, drops, _dropped_rx) = MountOwnerGuard::new();
+    let serviced = session.service_mounts_with(move || guard).await.unwrap();
+    assert!(serviced.is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert_eq!(session.pending_mount_access(), Some(MountAccess::Read));
+    let err = session
+        .resume(ResumeValue::NotHandled, &mut no_print)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PoolError::Runtime(exc) if exc.exc_type() == ExcType::PermissionError));
+
+    // (4) Unsubmitted: no mounts configured on the feed — closure is dropped without running.
+    let event = session
+        .feed("Path('/mnt/x.txt').read_text()", vec![], vec![], false, &mut no_print)
+        .await
+        .unwrap();
+    assert!(matches!(event, TurnEvent::OsCall { .. }), "got {event:?}");
+    assert_eq!(session.pending_mount_access(), None);
+    let (guard, drops, _dropped_rx) = MountOwnerGuard::new();
+    let serviced = session
+        .service_mounts_with(move || -> MountOwnerGuard {
+            let _unused = guard;
+            panic!("enter must not run when feed has no mounts");
+        })
+        .await
+        .unwrap();
+    assert!(serviced.is_none());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    let err = session
+        .resume(ResumeValue::NotHandled, &mut no_print)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PoolError::Runtime(exc) if exc.exc_type() == ExcType::PermissionError));
+
+    // (5) Unsubmitted: idle checkout (no pending suspension).
+    assert_eq!(session.pending_mount_access(), None);
+    let (guard, drops, _dropped_rx) = MountOwnerGuard::new();
+    let err = session
+        .service_mounts_with(move || -> MountOwnerGuard {
+            let _unused = guard;
+            panic!("enter must not run with no pending call");
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PoolError::Protocol(_)), "got {err:?}");
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+    // (6) Unsubmitted: pending external FunctionCall (not an OS call).
+    let event = session
+        .feed(
+            "ext()",
+            vec![],
+            vec![MountSpec::new("/mnt", dir.path(), MountSpecMode::ReadWrite).unwrap()],
+            false,
+            &mut no_print,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(event, TurnEvent::FunctionCall { .. }), "got {event:?}");
+    assert_eq!(session.pending_mount_access(), None);
+    let (guard, drops, _dropped_rx) = MountOwnerGuard::new();
+    let err = session
+        .service_mounts_with(move || -> MountOwnerGuard {
+            let _unused = guard;
+            panic!("enter must not run for an external function call");
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, PoolError::Protocol(_)), "got {err:?}");
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    let event = session
+        .resume(ResumeValue::Return(MontyObject::none()), &mut no_print)
+        .await
+        .unwrap();
+    assert_eq!(expect_complete(event), MontyObject::none());
+
+    session.finish().await.unwrap();
+}
+
+/// A panic inside the blocking mount job unwinds and drops the owner once,
+/// skips host I/O, and discards the worker.
+#[tokio::test]
+async fn service_mounts_with_panic_unwind_drops_owner_and_discards_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(config()).await.unwrap();
+    let mut session = pool.checkout(&ReplConfig::default()).await.unwrap();
+
+    let event = session
+        .feed(
+            "from pathlib import Path\nPath('/mnt/panic.txt').write_text('x')",
+            vec![],
+            vec![MountSpec::new("/mnt", dir.path(), MountSpecMode::ReadWrite).unwrap()],
+            false,
+            &mut no_print,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(event, TurnEvent::OsCall { .. }), "got {event:?}");
+
+    let (guard, drops, _dropped_rx) = MountOwnerGuard::new();
+    let err = session
+        .service_mounts_with(move || -> MountOwnerGuard {
+            let _keep = guard;
+            panic!("simulated owner panic");
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, PoolError::Protocol(msg) if msg.contains("blocking mount task failed")),
+        "got {err:?}"
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(!dir.path().join("panic.txt").exists());
+
+    // The worker was discarded on blocking task failure.
+    let err = session.service_mounts().await.unwrap_err();
+    assert!(matches!(err, PoolError::Finished), "got {err:?}");
+}
+
+/// `pending_mount_access` classifies real pending OS calls from a live worker:
+/// multibyte UTF-8 writes, binary writes, appends, non-mutating and mutating
+/// `open`, mkdir/rename/unlink/rmdir, and returns `None` for non-FS OS calls.
+#[tokio::test]
+async fn pending_mount_access_classifies_real_pending_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = Pool::new(config()).await.unwrap();
+    let mut session = pool.checkout(&ReplConfig::default()).await.unwrap();
+    let mount = || vec![MountSpec::new("/mnt", dir.path(), MountSpecMode::ReadWrite).unwrap()];
+
+    let code = "\
+import os
+from pathlib import Path
+Path('/mnt/a.txt').write_text('h\u{00e9}llo\u{1f980}')
+Path('/mnt/a.txt').read_text()
+Path('/mnt/b.bin').write_bytes(b'\\x00\\x01\\xff\\x2a')
+Path('/mnt/b.bin').read_bytes()
+with open('/mnt/a.txt', 'r') as f:
+    f.read()
+with open('/mnt/b.bin', 'rb') as f:
+    f.read()
+with open('/mnt/c.txt', 'w') as f:
+    f.write('\u{65e5}\u{672c}')
+with open('/mnt/c.txt', 'a') as f:
+    f.write('\u{20ac}')
+with open('/mnt/d.bin', 'ab') as f:
+    f.write(b'\\xde\\xad\\xbe')
+Path('/mnt/sub').mkdir()
+Path('/mnt/a.txt').rename('/mnt/a2.txt')
+Path('/mnt/a2.txt').unlink()
+Path('/mnt/sub').rmdir()
+os.getenv('TEST_VAR')
+'ok'";
+
+    let mut observed = Vec::new();
+    let mut event = session.feed(code, vec![], mount(), false, &mut no_print).await.unwrap();
+    loop {
+        match event {
+            TurnEvent::OsCall { function_name, .. } => {
+                let access = session.pending_mount_access();
+                observed.push((function_name, access));
+                event = match session.service_mounts().await.unwrap() {
+                    Some(value) => session.resume_serviced(value, &mut no_print).await.unwrap(),
+                    None => session
+                        .resume(ResumeValue::Return(MontyObject::none()), &mut no_print)
+                        .await
+                        .unwrap(),
+                };
+            }
+            TurnEvent::Complete(val) => {
+                assert_eq!(val, MontyObject::string("ok".to_owned()));
+                break;
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        observed,
+        vec![
+            ("Path.write_text".to_owned(), Some(MountAccess::Write { bytes: 10 })),
+            ("Path.read_text".to_owned(), Some(MountAccess::Read)),
+            ("Path.write_bytes".to_owned(), Some(MountAccess::Write { bytes: 4 })),
+            ("Path.read_bytes".to_owned(), Some(MountAccess::Read)),
+            ("open".to_owned(), Some(MountAccess::Read)),
+            ("Path.read_text".to_owned(), Some(MountAccess::Read)),
+            ("open".to_owned(), Some(MountAccess::Read)),
+            ("Path.read_bytes".to_owned(), Some(MountAccess::Read)),
+            ("open".to_owned(), Some(MountAccess::Write { bytes: 0 })),
+            ("Path.append_text".to_owned(), Some(MountAccess::Write { bytes: 6 })),
+            ("open".to_owned(), Some(MountAccess::Write { bytes: 0 })),
+            ("Path.append_text".to_owned(), Some(MountAccess::Write { bytes: 3 })),
+            ("open".to_owned(), Some(MountAccess::Write { bytes: 0 })),
+            ("Path.append_bytes".to_owned(), Some(MountAccess::Write { bytes: 3 })),
+            ("Path.mkdir".to_owned(), Some(MountAccess::Write { bytes: 0 })),
+            ("Path.rename".to_owned(), Some(MountAccess::Write { bytes: 0 })),
+            ("Path.unlink".to_owned(), Some(MountAccess::Write { bytes: 0 })),
+            ("Path.rmdir".to_owned(), Some(MountAccess::Write { bytes: 0 })),
+            ("os.getenv".to_owned(), None),
+        ]
+    );
+
+    // Existing combined API still works on the same session.
+    let result = session
+        .feed("Path('/mnt/c.txt').read_text()", vec![], mount(), false, &mut no_print)
+        .await;
+    let event = feed_with_mounts(&mut session, result).await.unwrap();
+    assert_eq!(expect_complete(event), MontyObject::string("日本€".to_owned()));
+    session.finish().await.unwrap();
+}
+
+/// `resume_serviced` falls back to sending a catchable `RuntimeError` when a
+/// serviced mount result exceeds the wire frame limit, instead of stranding the
+/// suspended feed.
+#[tokio::test]
+async fn resume_serviced_oversize_result_falls_back_to_catchable_error_on_mount_call() {
+    const OVERSIZE: usize = 257 * 1024 * 1024;
+    let _big = BIG_ALLOCATIONS.lock().await;
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("data.txt"), "small").unwrap();
+
+    let pool = Pool::new(config()).await.unwrap();
+    let mut session = pool.checkout(&ReplConfig::default()).await.unwrap();
+
+    let code = "\
+from pathlib import Path
+try:
+    Path('/mnt/data.txt').read_text()
+    caught = 'none'
+except RuntimeError as exc:
+    caught = str(exc)
+caught";
+    let event = session
+        .feed(
+            code,
+            vec![],
+            vec![MountSpec::new("/mnt", dir.path(), MountSpecMode::ReadOnly).unwrap()],
+            false,
+            &mut no_print,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(event, TurnEvent::OsCall { .. }), "got {event:?}");
+    assert_eq!(session.pending_mount_access(), Some(MountAccess::Read));
+
+    let serviced = session.service_mounts().await.unwrap();
+    assert!(serviced.is_some());
+
+    let event = session
+        .resume_serviced(
+            ResumeValue::Return(MontyObject::string("x".repeat(OVERSIZE))),
+            &mut no_print,
+        )
+        .await
+        .unwrap();
+    let result = expect_complete(event);
+    let message = result.as_ref().as_str().expect("expected caught error string");
+    assert!(
+        message.contains("request frame") && message.contains("exceeds the maximum"),
+        "unexpected caught message: {message:?}"
+    );
+    session.finish().await.unwrap();
 }

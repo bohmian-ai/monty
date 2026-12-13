@@ -263,6 +263,22 @@ pub enum MountSpecMode {
     Overlay,
 }
 
+/// Classification of a pending filesystem OS call before mount servicing.
+///
+/// Returned by [`Checkout::pending_mount_access`] so callers can acquire
+/// appropriate host-side access (shared for reads, exclusive for mutations)
+/// and account for write payload bytes before handing ownership to
+/// [`Checkout::service_mounts_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountAccess {
+    /// Non-mutating filesystem operation (stat, existence check, read, scan, non-creating open).
+    Read,
+    /// Mutating filesystem operation (write, append, create/truncate open, exclusive create,
+    /// mkdir, unlink, rmdir, rename) carrying the payload byte length (`0` for metadata or
+    /// empty-payload mutations).
+    Write { bytes: u64 },
+}
+
 /// How a protocol turn ended: a suspension that needs an answer from the
 /// caller, or completion of the fed snippet.
 #[derive(Debug)]
@@ -1157,6 +1173,28 @@ impl Checkout {
         self.expect_turn(&request, on_print).await
     }
 
+    /// Classifies the currently suspended [`TurnEvent::OsCall`] for mount
+    /// servicing without cloning or parsing its payload.
+    ///
+    /// Returns `None` when no feed mounts are configured, no OS call is
+    /// pending, the checkout is not ready, or the pending OS call is not a
+    /// filesystem operation. Otherwise returns [`MountAccess::Read`] or
+    /// [`MountAccess::Write`] derived directly from the retained
+    /// [`OsFunctionCall`].
+    #[must_use]
+    pub fn pending_mount_access(&self) -> Option<MountAccess> {
+        if self.worker.is_none() || self.turn_in_flight || self.feed_mounts.is_none() {
+            return None;
+        }
+        let Pending::Call {
+            os_call: Some(call), ..
+        } = self.pending.as_ref()?
+        else {
+            return None;
+        };
+        classify_mount_access(call)
+    }
+
     /// Answers a pending [`TurnEvent::OsCall`] from this feed's mounts, when
     /// they cover it.
     ///
@@ -1176,7 +1214,46 @@ impl Checkout {
     /// this future mid-servicing abandons the feed's mount state and is
     /// treated exactly like a cancellation mid-turn: the worker is discarded
     /// on the next call.
+    ///
+    /// It is [`Checkout::service_mounts`] followed by
+    /// [`Checkout::resume_serviced`]; a caller that must not hold a scarce
+    /// resource across the host I/O calls the two itself.
     pub async fn resume_from_mounts(&mut self, on_print: OnPrint<'_>) -> Result<Option<TurnEvent>, PoolError> {
+        match self.service_mounts().await? {
+            Some(value) => self.resume_serviced(value, on_print).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Services a pending [`TurnEvent::OsCall`] from this feed's mounts without
+    /// resuming the sandbox.
+    ///
+    /// `Ok(Some(value))` means a mount serviced the call, possibly into an
+    /// error such as `PermissionError`; pass `value` to
+    /// [`Checkout::resume_serviced`]. `Ok(None)` means no mount covers the call
+    /// and the suspension is left intact, as for [`Checkout::resume_from_mounts`].
+    /// The host I/O and its cancellation rules are those of
+    /// [`Checkout::resume_from_mounts`]; the worker stays suspended throughout.
+    pub async fn service_mounts(&mut self) -> Result<Option<ResumeValue>, PoolError> {
+        self.service_mounts_with(|| ()).await
+    }
+
+    /// Services a pending [`TurnEvent::OsCall`] from this feed's mounts while
+    /// transferring an opaque owner returned by `enter` into the blocking I/O
+    /// job.
+    ///
+    /// When the feed has mounts and a pending OS call, `enter` is moved into
+    /// the blocking task and invoked immediately before
+    /// [`MountTable::handle_os_call`]. Its returned owner stays alive in the
+    /// blocking job through the handler and is dropped there before returning —
+    /// including on mount error, panic unwind, or cancellation of the awaiting
+    /// future. When the checkout is not ready, no OS call is pending, or the
+    /// feed has no mounts, `enter` is dropped without running.
+    pub async fn service_mounts_with<G, F>(&mut self, enter: F) -> Result<Option<ResumeValue>, PoolError>
+    where
+        G: Send + 'static,
+        F: FnOnce() -> G + Send + 'static,
+    {
         self.ensure_ready()?;
         let Some(Pending::Call { os_call, .. }) = &mut self.pending else {
             return Err(PoolError::Protocol("no suspended call to resume".into()));
@@ -1189,44 +1266,34 @@ impl Checkout {
         // The call is *moved* into the table so a covered write's payload
         // reaches overlay storage without a copy; an uncovered call comes back
         // unchanged and is put back for the caller to answer.
-        let outcome = match self.feed_mounts.take() {
-            Some(mut mounts) => {
-                // Table and call move into the blocking task and back out.
-                // `turn_in_flight` spans the await: a caller cancelling here
-                // abandons both, condemning the worker via the same mechanism
-                // as a cancellation mid-turn-I/O (see `request_turn`).
-                self.turn_in_flight = true;
-                let (mounts, outcome) = self
-                    .run_blocking(move || {
-                        let outcome = mounts.handle_os_call(*call);
-                        (mounts, outcome)
-                    })
-                    .await?;
-                self.feed_mounts = Some(mounts);
-                self.turn_in_flight = false;
-                outcome
-            }
-            None => MountCallOutcome::NotHandled(*call),
+        let outcome = if let Some(mut mounts) = self.feed_mounts.take() {
+            // Table, call and owner entry closure move into the blocking
+            // task. `turn_in_flight` spans the await: a caller cancelling
+            // here abandons them, condemning the worker via the same
+            // mechanism as a cancellation mid-turn-I/O (see `request_turn`),
+            // while the running blocking job retains the owner until
+            // `handle_os_call` exits.
+            self.turn_in_flight = true;
+            let (mounts, outcome) = self
+                .run_blocking(move || {
+                    let owner = enter();
+                    let outcome = mounts.handle_os_call(*call);
+                    drop(owner);
+                    (mounts, outcome)
+                })
+                .await?;
+            self.feed_mounts = Some(mounts);
+            self.turn_in_flight = false;
+            outcome
+        } else {
+            drop(enter);
+            MountCallOutcome::NotHandled(*call)
         };
         match outcome {
-            MountCallOutcome::Handled(result) => {
-                let value = match result {
-                    Ok(obj) => ResumeValue::Return(obj),
-                    Err(err) => ResumeValue::Error(err.into_exception()),
-                };
-                match self.resume(value, &mut *on_print).await {
-                    // The result never reached the worker (too large or too deep
-                    // to encode), so the call is still suspended — answer it
-                    // with that error instead, letting the sandbox raise a
-                    // catchable exception rather than stranding the feed. Only
-                    // a rejection before the frame is written leaves `pending`
-                    // set, so this cannot catch a genuine sandbox exception.
-                    Err(PoolError::Runtime(exc)) if self.pending.is_some() => {
-                        self.resume(ResumeValue::Error(exc), on_print).await.map(Some)
-                    }
-                    other => other.map(Some),
-                }
-            }
+            MountCallOutcome::Handled(result) => Ok(Some(match result {
+                Ok(obj) => ResumeValue::Return(obj),
+                Err(err) => ResumeValue::Error(err.into_exception()),
+            })),
             MountCallOutcome::NotHandled(call) => {
                 let Some(Pending::Call { os_call, .. }) = &mut self.pending else {
                     unreachable!("checked above");
@@ -1234,6 +1301,24 @@ impl Checkout {
                 *os_call = Some(Box::new(call));
                 Ok(None)
             }
+        }
+    }
+
+    /// Resumes the sandbox with `value`, an answer [`Checkout::service_mounts`]
+    /// or [`Checkout::service_mounts_with`] returned.
+    ///
+    /// A result that never reached the worker (too large or too deep to
+    /// encode) leaves the call suspended, so it is answered with that error
+    /// instead, letting the sandbox raise a catchable exception rather than
+    /// stranding the feed.
+    pub async fn resume_serviced(&mut self, value: ResumeValue, on_print: OnPrint<'_>) -> Result<TurnEvent, PoolError> {
+        match self.resume(value, &mut *on_print).await {
+            // Only a rejection before the frame is written leaves `pending`
+            // set, so this cannot catch a genuine sandbox exception.
+            Err(PoolError::Runtime(exc)) if self.pending.is_some() => {
+                self.resume(ResumeValue::Error(exc), on_print).await
+            }
+            other => other,
         }
     }
 
@@ -2949,3 +3034,16 @@ fn build_mount_table(mounts: Vec<MountSpec>) -> Result<MountTable, PoolError> {
 fn suspension_position(position: Option<impl Into<SourceRange>>) -> SourceRange {
     position.map_or_else(SourceRange::unknown, Into::into)
 }
+
+/// Describe access without consuming the suspended operation or copying its payload.
+fn classify_mount_access(call: &OsFunctionCall) -> Option<MountAccess> {
+    call.fs_primary_path()?;
+    Some(match call.write_payload_bytes() {
+        Some(bytes) => MountAccess::Write { bytes },
+        None => MountAccess::Read,
+    })
+}
+
+#[cfg(test)]
+#[path = "../tests/unit/checkout.rs"]
+mod tests;
